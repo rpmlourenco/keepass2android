@@ -347,24 +347,28 @@ jobs:
         if (!$env:KP2A_KEYSTORE_BASE64 -or !$env:MyAndroidSigningStorePass -or !$env:MyAndroidSigningKeyPass) {
           throw 'The fork signing secrets are required.'
         }
-        $env:KeyStore = (Join-Path $env:RUNNER_TEMP 'kp2a-fork.p12').Replace('\', '/')
+        $keyStore = Join-Path $env:RUNNER_TEMP 'kp2a-fork.p12'
         try {
-          [IO.File]::WriteAllBytes($env:KeyStore, [Convert]::FromBase64String($env:KP2A_KEYSTORE_BASE64))
+          [IO.File]::WriteAllBytes($keyStore, [Convert]::FromBase64String($env:KP2A_KEYSTORE_BASE64))
           Remove-Item Env:KP2A_KEYSTORE_BASE64
           make apk Configuration=Release Flavor=Net DonationMode=Web
           if ($LASTEXITCODE -ne 0) { throw 'APK build failed.' }
 
           $apk = Get-Item -LiteralPath 'src/keepass2android-app/bin/Release/net9.0-android/publish/keepass2android.keepass2android-Signed.apk'
-          $signer = Get-ChildItem (Join-Path $env:ANDROID_SDK_ROOT 'build-tools') -Filter apksigner.bat -Recurse |
+          $signer = Get-ChildItem (Join-Path $env:ANDROID_SDK_ROOT 'build-tools') -Filter apksigner.jar -Recurse |
             Sort-Object FullName -Descending | Select-Object -First 1
           if (!$signer) { throw 'apksigner is unavailable.' }
-          $certificate = & $signer.FullName verify --print-certs $apk.FullName
-          if ($LASTEXITCODE -ne 0 -or $certificate -notcontains 'Signer #1 certificate SHA-256 digest: 60d6833b7d358d4e74f22e8bf3f36ba97a24b6e3555c69e054e39032e4c7c26b') {
+          $outputApk = 'keepass2android-fork-Signed.apk'
+          java -jar $signer.FullName sign --ks $keyStore --ks-key-alias kp2a --ks-pass env:MyAndroidSigningStorePass --key-pass env:MyAndroidSigningKeyPass --out $outputApk $apk.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Persistent APK signing failed.' }
+          $certificate = java -jar $signer.FullName verify --print-certs $outputApk
+          if ($LASTEXITCODE -ne 0) { throw 'Signed APK verification failed.' }
+          $certificate | Write-Output
+          if ($certificate -notcontains 'Signer #1 certificate SHA-256 digest: 60d6833b7d358d4e74f22e8bf3f36ba97a24b6e3555c69e054e39032e4c7c26b') {
             throw 'APK certificate does not match the persistent fork key.'
           }
-          Copy-Item -LiteralPath $apk.FullName -Destination 'keepass2android-fork-Signed.apk'
         } finally {
-          if (Test-Path -LiteralPath $env:KeyStore) { Remove-Item -LiteralPath $env:KeyStore }
+          if (Test-Path -LiteralPath $keyStore) { Remove-Item -LiteralPath $keyStore }
         }
 
     - name: Upload signed fork APK
