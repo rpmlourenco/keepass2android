@@ -183,14 +183,23 @@ public class WebDavStorage extends JavaFileStorageBase {
     }
 
 
+    private Request.Builder addPreemptiveBasicAuth(Request.Builder builder, ConnectionInfo ci) {
+        // Avoid the initial 401 challenge for HTTPS WebDAV servers using HTTP Basic auth.
+        // Never send credentials preemptively over cleartext HTTP.
+        if (ci.URL.startsWith("https://") && ci.username != null && ci.password != null) {
+            builder.header("Authorization", okhttp3.Credentials.basic(ci.username, ci.password));
+        }
+        return builder;
+    }
+
     @Override
     public InputStream openFileForRead(String path) throws Exception {
         try {
             ConnectionInfo ci = splitStringToConnectionInfo(path);
 
-            Request request = new Request.Builder()
+            Request request = addPreemptiveBasicAuth(new Request.Builder()
                     .url(new URL(ci.URL))
-                    .method("GET", null)
+                    .method("GET", null), ci)
                     .build();
 
             Response response = getClient(ci).newCall(request).execute();
@@ -201,8 +210,9 @@ public class WebDavStorage extends JavaFileStorageBase {
         }
     }
 
-    //client to be reused (connection pool/thread pool). We're building a custom client for each ConnectionInfo in getClient for actual usage
+    // Reuse the connection pool/thread pool and authentication cache across WebDAV calls.
     final OkHttpClient baseClient = new OkHttpClient();
+    private final Map<String, CachingAuthenticator> authCache = new ConcurrentHashMap<>();
 
     private OkHttpClient getClient(ConnectionInfo ci) throws NoSuchAlgorithmException, KeyManagementException, KeyStoreException, IOException {
 
@@ -214,7 +224,6 @@ public class WebDavStorage extends JavaFileStorageBase {
 
 
         OkHttpClient.Builder builder = baseClient.newBuilder();
-        final Map<String, CachingAuthenticator> authCache = new ConcurrentHashMap<>();
 
         com.burgstaller.okhttp.digest.Credentials credentials = new com.burgstaller.okhttp.digest.Credentials(ci.username, ci.password);
         final BasicAuthenticator basicAuthenticator = new BasicAuthenticator(credentials);
@@ -229,10 +238,12 @@ public class WebDavStorage extends JavaFileStorageBase {
         builder = builder.authenticator(new CachingAuthenticatorDecorator(authenticator, authCache))
                 .addInterceptor(new AuthenticationCacheInterceptor(authCache));
 
-        //Set the timeouts for every client. without this, okhttp's defaults of 10 seconds apply. 
-        builder.connectTimeout(25, TimeUnit.SECONDS);
-        builder.readTimeout(60, TimeUnit.SECONDS);
-        builder.writeTimeout(60, TimeUnit.SECONDS);
+        // OkHttp defaults to 10-second read/write/connect timeouts. A ~33 MB KDBX can
+        // legitimately take longer over WebDAV, so set explicit timeouts regardless
+        // of certificate-validation mode.
+        builder.connectTimeout(30, TimeUnit.SECONDS);
+        builder.readTimeout(120, TimeUnit.SECONDS);
+        builder.writeTimeout(120, TimeUnit.SECONDS);
 
         if ((mCertificateErrorHandler != null) && (!mCertificateErrorHandler.alwaysFailOnValidationError())) {
 
@@ -274,10 +285,10 @@ public class WebDavStorage extends JavaFileStorageBase {
         //encodes non-ascii characters and spaces, and it leaves already encoded paths untouched.
         String destinationUrl = HttpUrl.get(destinationCi.URL).toString();
 
-        Request.Builder requestBuilder = new Request.Builder()
+        Request.Builder requestBuilder = addPreemptiveBasicAuth(new Request.Builder()
                 .url(new URL(sourceCi.URL))
                 .method("MOVE", null) // "MOVE" is the HTTP method
-                .header("Destination", destinationUrl); // New URI for the resource
+                .header("Destination", destinationUrl), sourceCi); // New URI for the resource
 
 
         // Add Overwrite header (but don't rely on it solely)
@@ -342,9 +353,9 @@ public class WebDavStorage extends JavaFileStorageBase {
             // First check if file exists using PROPFIND
             if (fileExists(ci)) {
                 // File exists, proceed with deletion
-                Request request = new Request.Builder()
+                Request request = addPreemptiveBasicAuth(new Request.Builder()
                         .url(new URL(ci.URL))
-                        .delete()
+                        .delete(), ci)
                         .build();
                 Response response = getClient(ci).newCall(request).execute();
                 try {
@@ -367,7 +378,7 @@ public class WebDavStorage extends JavaFileStorageBase {
      */
     private boolean fileExists(ConnectionInfo ci) throws Exception {
         try {
-            Request request = new Request.Builder()
+            Request request = addPreemptiveBasicAuth(new Request.Builder()
                     .url(new URL(ci.URL))
                     .method("PROPFIND", RequestBody.create(MediaType.parse("application/xml"),
                             "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n" +
@@ -377,7 +388,7 @@ public class WebDavStorage extends JavaFileStorageBase {
                             "    </D:prop>\n" +
                             "</D:propfind>"))
                     .header("Depth", "0")
-                    .header("Content-Type", "application/xml")
+                    .header("Content-Type", "application/xml"), ci)
                     .build();
 
             Response response = getClient(ci).newCall(request).execute();
@@ -503,13 +514,14 @@ public class WebDavStorage extends JavaFileStorageBase {
                 requestBody = RequestBody.create(data, MediaType.parse("application/binary"));
             }
 
-            Request request = new Request.Builder()
+            Request request = addPreemptiveBasicAuth(new Request.Builder()
                     .url(new URL(ci.URL))
-                    .put(requestBody)
+                    .put(requestBody), ci)
                     .build();
 
-            Response response = getClient(ci).newCall(request).execute();
-            checkStatus(response);
+            try (Response response = getClient(ci).newCall(request).execute()) {
+                checkStatus(response);
+            }
         } catch (Exception e) {
             throw convertException(e);
         }
@@ -524,13 +536,14 @@ public class WebDavStorage extends JavaFileStorageBase {
             String newFolder = createFilePath(parentPath, newDirName);
             ConnectionInfo ci = splitStringToConnectionInfo(newFolder);
 
-            Request request = new Request.Builder()
+            Request request = addPreemptiveBasicAuth(new Request.Builder()
                     .url(new URL(ci.URL))
-                    .method("MKCOL", null)
+                    .method("MKCOL", null), ci)
                     .build();
 
-            Response response = getClient(ci).newCall(request).execute();
-            checkStatus(response);
+            try (Response response = getClient(ci).newCall(request).execute()) {
+                checkStatus(response);
+            }
             return newFolder;
         } catch (Exception e) {
             throw convertException(e);
@@ -567,18 +580,17 @@ public class WebDavStorage extends JavaFileStorageBase {
                     " <d:prop><d:displayname/><d:getlastmodified/><d:getcontentlength/></d:prop>\n" +
                     "</d:propfind>\n";
             Log.d("WEBDAV", "starting query for " + ci.URL);
-            Request request = new Request.Builder()
+            Request request = addPreemptiveBasicAuth(new Request.Builder()
                     .url(new URL(ci.URL))
                     .method("PROPFIND", RequestBody.create(MediaType.parse("application/xml"),requestBody))
-                    .addHeader("Depth",String.valueOf(depth))
-
+                    .addHeader("Depth",String.valueOf(depth)), ci)
                     .build();
 
-            Response response = getClient(ci).newCall(request).execute();
-
-            checkStatus(response);
-
-            String xml = response.body().string();
+            String xml;
+            try (Response response = getClient(ci).newCall(request).execute()) {
+                checkStatus(response);
+                xml = response.body().string();
+            }
 
             PropfindXmlParser parser = new PropfindXmlParser();
             List<PropfindXmlParser.Response> responses = parser.parse(new StringReader(xml));
@@ -706,14 +718,14 @@ public class WebDavStorage extends JavaFileStorageBase {
         try {
             ConnectionInfo ci = splitStringToConnectionInfo(path);
 
-            Request request = new Request.Builder()
+            Request request = addPreemptiveBasicAuth(new Request.Builder()
                     .url(new URL(ci.URL))
-                    .delete()
+                    .delete(), ci)
                     .build();
 
-            Response response = getClient(ci).newCall(request).execute();
-
-            checkStatus(response);
+            try (Response response = getClient(ci).newCall(request).execute()) {
+                checkStatus(response);
+            }
         } catch (Exception e) {
             throw convertException(e);
         }
@@ -841,3 +853,4 @@ public class WebDavStorage extends JavaFileStorageBase {
     }
 
 }
+
