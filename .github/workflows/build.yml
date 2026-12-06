@@ -333,7 +333,50 @@ jobs:
       run: |
         make dotnetbuild Flavor=Net          
 
+    - name: Build fork APK with persistent signature
+      if: github.repository == 'rpmlourenco/keepass2android' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      env:
+        KP2A_KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        MyAndroidSigningStorePass: ${{ secrets.KEY_STORE_PASSWORD }}
+        MyAndroidSigningKeyPass: ${{ secrets.KEY_PASSWORD }}
+        DropboxAppKey: ${{ secrets.DROPBOX_APP_KEY }}
+        DropboxAppSecret: ${{ secrets.DROPBOX_APP_SECRET }}
+        DropboxAppFolderAppKey: ${{ secrets.DROPBOX_APP_FOLDER_APP_KEY }}
+        DropboxAppFolderAppSecret: ${{ secrets.DROPBOX_APP_FOLDER_APP_SECRET }}
+      run: |
+        if (!$env:KP2A_KEYSTORE_BASE64 -or !$env:MyAndroidSigningStorePass -or !$env:MyAndroidSigningKeyPass) {
+          throw 'The fork signing secrets are required.'
+        }
+        $env:KeyStore = (Join-Path $env:RUNNER_TEMP 'kp2a-fork.p12').Replace('\', '/')
+        try {
+          [IO.File]::WriteAllBytes($env:KeyStore, [Convert]::FromBase64String($env:KP2A_KEYSTORE_BASE64))
+          Remove-Item Env:KP2A_KEYSTORE_BASE64
+          make apk Configuration=Release Flavor=Net DonationMode=Web
+          if ($LASTEXITCODE -ne 0) { throw 'APK build failed.' }
+
+          $apk = Get-Item -LiteralPath 'src/keepass2android-app/bin/Release/net9.0-android/publish/keepass2android.keepass2android-Signed.apk'
+          $signer = Get-ChildItem (Join-Path $env:ANDROID_SDK_ROOT 'build-tools') -Filter apksigner.bat -Recurse |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$signer) { throw 'apksigner is unavailable.' }
+          $certificate = & $signer.FullName verify --print-certs $apk.FullName
+          if ($LASTEXITCODE -ne 0 -or $certificate -notcontains 'Signer #1 certificate SHA-256 digest: 60d6833b7d358d4e74f22e8bf3f36ba97a24b6e3555c69e054e39032e4c7c26b') {
+            throw 'APK certificate does not match the persistent fork key.'
+          }
+          Copy-Item -LiteralPath $apk.FullName -Destination 'keepass2android-fork-Signed.apk'
+        } finally {
+          if (Test-Path -LiteralPath $env:KeyStore) { Remove-Item -LiteralPath $env:KeyStore }
+        }
+
+    - name: Upload signed fork APK
+      if: github.repository == 'rpmlourenco/keepass2android' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/upload-artifact@v4
+      with:
+        name: keepass2android-fork-signed
+        path: keepass2android-fork-Signed.apk
+        if-no-files-found: error
+
     - name: Build APK (net)
+      if: ${{ !(github.repository == 'rpmlourenco/keepass2android' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       env:
         DropboxAppKey: ${{ secrets.DROPBOX_APP_KEY }}
         DropboxAppSecret: ${{ secrets.DROPBOX_APP_SECRET }}
@@ -343,6 +386,7 @@ jobs:
         make apk Configuration=Release Flavor=Net DonationMode=Web
 
     - name: Archive production artifacts (net)
+      if: ${{ !(github.repository == 'rpmlourenco/keepass2android' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       uses: actions/upload-artifact@v4
       with:
         name: archive APK ('net' built on ${{ github.job }})
