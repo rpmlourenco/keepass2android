@@ -1,0 +1,69 @@
+name: Sign previously built fork APK
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/sign-existing-fork-apk.yml]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  sign:
+    if: github.repository == 'rpmlourenco/keepass2android'
+    runs-on: windows-2022
+    steps:
+    - name: Download verified WebDAV build from this repository
+      uses: actions/download-artifact@v4
+      with:
+        name: archive APK ('net' built on windows)
+        run-id: 47650022827
+        github-token: ${{ github.token }}
+        path: source-apk
+
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '17'
+
+    - name: Sign and verify fork APK
+      env:
+        KP2A_KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        MyAndroidSigningStorePass: ${{ secrets.KEY_STORE_PASSWORD }}
+        MyAndroidSigningKeyPass: ${{ secrets.KEY_PASSWORD }}
+      run: |
+        if (!$env:KP2A_KEYSTORE_BASE64 -or !$env:MyAndroidSigningStorePass -or !$env:MyAndroidSigningKeyPass) {
+          throw 'The fork signing secrets are required.'
+        }
+        $keyStore = Join-Path $env:RUNNER_TEMP 'kp2a-fork.p12'
+        try {
+          [IO.File]::WriteAllBytes($keyStore, [Convert]::FromBase64String($env:KP2A_KEYSTORE_BASE64))
+          Remove-Item Env:KP2A_KEYSTORE_BASE64
+          $apk = Get-Item -LiteralPath 'source-apk/keepass2android.keepass2android-Signed.apk'
+          $signer = Get-ChildItem (Join-Path $env:ANDROID_SDK_ROOT 'build-tools') -Filter apksigner.jar -Recurse |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$signer) { throw 'apksigner is unavailable.' }
+          $outputApk = 'keepass2android-fork-Signed.apk'
+          java -jar $signer.FullName sign --ks $keyStore --ks-key-alias kp2a --ks-pass env:MyAndroidSigningStorePass --key-pass env:MyAndroidSigningKeyPass --out $outputApk $apk.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Persistent APK signing failed.' }
+          $certificate = java -jar $signer.FullName verify --print-certs $outputApk
+          if ($LASTEXITCODE -ne 0) { throw 'Signed APK verification failed.' }
+          $certificate | Write-Output
+          $digests = @($certificate | ForEach-Object {
+            if ($_ -match '(?i)certificate SHA-256 digest:\s*([0-9a-f]{64})\s*$') { $Matches[1] }
+          } | Sort-Object -Unique)
+          if ($digests.Count -ne 1 -or $digests[0] -ne '60d6833b7d358d4e74f22e8bf3f36ba97a24b6e3555c69e054e39032e4c7c26b') {
+            throw 'APK certificate does not match the persistent fork key.'
+          }
+        } finally {
+          if (Test-Path -LiteralPath $keyStore) { Remove-Item -LiteralPath $keyStore }
+        }
+
+    - name: Upload signed fork APK
+      uses: actions/upload-artifact@v4
+      with:
+        name: keepass2android-fork-signed
+        path: keepass2android-fork-Signed.apk
+        if-no-files-found: error

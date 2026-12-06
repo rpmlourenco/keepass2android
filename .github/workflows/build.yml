@@ -364,7 +364,10 @@ jobs:
           $certificate = java -jar $signer.FullName verify --print-certs $outputApk
           if ($LASTEXITCODE -ne 0) { throw 'Signed APK verification failed.' }
           $certificate | Write-Output
-          if ($certificate -notcontains 'Signer #1 certificate SHA-256 digest: 60d6833b7d358d4e74f22e8bf3f36ba97a24b6e3555c69e054e39032e4c7c26b') {
+          $digests = @($certificate | ForEach-Object {
+            if ($_ -match '(?i)certificate SHA-256 digest:\s*([0-9a-f]{64})\s*$') { $Matches[1] }
+          } | Sort-Object -Unique)
+          if ($digests.Count -ne 1 -or $digests[0] -ne '60d6833b7d358d4e74f22e8bf3f36ba97a24b6e3555c69e054e39032e4c7c26b') {
             throw 'APK certificate does not match the persistent fork key.'
           }
         } finally {
